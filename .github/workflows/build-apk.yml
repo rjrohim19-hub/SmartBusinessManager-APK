@@ -174,9 +174,8 @@ jobs:
               }
           }
           EOF
-
-      - name: Build APK
-        run: gradle assembleDebug
+- name: Build APK
+        run: gradle assembleDebug -Dorg.gradle.jvmargs="-Xmx4g"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
