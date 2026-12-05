@@ -78,8 +78,8 @@ jobs:
                   applicationId = "com.rjrohim.smartbusinessmanager"
                   minSdk = 23
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
               }
 
               compileOptions {
@@ -96,18 +96,24 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="28" />
+
               <application
                   android:allowBackup="true"
                   android:label="Smart Business Manager"
                   android:theme="@style/AppTheme"
                   android:usesCleartextTraffic="false">
+
                   <activity
                       android:name=".MainActivity"
                       android:exported="true">
+
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
+
                   </activity>
               </application>
           </manifest>
@@ -128,15 +134,66 @@ jobs:
           package com.rjrohim.smartbusinessmanager
 
           import android.app.Activity
+          import android.app.DownloadManager
+          import android.content.ContentValues
+          import android.content.Context
+          import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
+          import android.os.Environment
+          import android.provider.MediaStore
           import android.webkit.CookieManager
+          import android.webkit.DownloadListener
+          import android.webkit.JavascriptInterface
           import android.webkit.WebChromeClient
           import android.webkit.WebSettings
           import android.webkit.WebView
           import android.webkit.WebViewClient
+          import android.webkit.URLUtil
+          import android.widget.Toast
+          import android.util.Base64
+          import java.io.File
+          import java.io.FileOutputStream
 
           class MainActivity : Activity() {
+
               private lateinit var webView: WebView
+
+              private val downloadScript = """
+                  (function() {
+                      if (window.reportDownloadHandlerAdded) return;
+                      window.reportDownloadHandlerAdded = true;
+
+                      document.addEventListener('click', function(event) {
+                          var link = event.target.closest('a');
+                          if (!link) return;
+
+                          var url = link.href || '';
+                          if (!url.startsWith('blob:')) return;
+
+                          event.preventDefault();
+                          event.stopPropagation();
+
+                          fetch(url).then(function(response) {
+                              return response.blob();
+                          }).then(function(blob) {
+                              var reader = new FileReader();
+                              reader.onloadend = function() {
+                                  var data = reader.result.split(',')[1];
+                                  var filename = link.download || 'business-report';
+                                  AndroidDownloader.saveBase64File(
+                                      filename,
+                                      blob.type || 'application/octet-stream',
+                                      data
+                                  );
+                              };
+                              reader.readAsDataURL(blob);
+                          }).catch(function(error) {
+                              alert('রিপোর্ট তৈরি করা যায়নি। আবার চেষ্টা করুন।');
+                          });
+                      }, true);
+                  })();
+              """.trimIndent()
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -151,8 +208,30 @@ jobs:
                   webView.settings.databaseEnabled = true
                   webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
 
-                  webView.webViewClient = WebViewClient()
+                  webView.addJavascriptInterface(
+                      DownloadBridge(this),
+                      "AndroidDownloader"
+                  )
+
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          super.onPageFinished(view, url)
+                          view?.evaluateJavascript(downloadScript, null)
+                      }
+                  }
+
                   webView.webChromeClient = WebChromeClient()
+
+                  webView.setDownloadListener(
+                      DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                          downloadNormalFile(
+                              url,
+                              userAgent,
+                              contentDisposition,
+                              mimeType
+                          )
+                      }
+                  )
 
                   setContentView(webView)
 
@@ -160,6 +239,114 @@ jobs:
                       webView.loadUrl("https://rjrohim19-hub.github.io/smart-business-manager/")
                   } else {
                       webView.restoreState(savedInstanceState)
+                  }
+              }
+
+              private fun downloadNormalFile(
+                  url: String,
+                  userAgent: String,
+                  contentDisposition: String?,
+                  mimeType: String?
+              ) {
+                  try {
+                      val uri = Uri.parse(url)
+                      if (uri.scheme != "http" && uri.scheme != "https") return
+
+                      val filename = URLUtil.guessFileName(
+                          url,
+                          contentDisposition,
+                          mimeType
+                      )
+
+                      val request = DownloadManager.Request(uri)
+                      request.setTitle(filename)
+                      request.setDescription("Smart Business Manager রিপোর্ট ডাউনলোড হচ্ছে")
+                      request.setNotificationVisibility(
+                          DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                      )
+                      request.setDestinationInExternalPublicDir(
+                          Environment.DIRECTORY_DOWNLOADS,
+                          filename
+                      )
+                      request.addRequestHeader("User-Agent", userAgent)
+
+                      val cookie = CookieManager.getInstance().getCookie(url)
+                      if (!cookie.isNullOrEmpty()) {
+                          request.addRequestHeader("Cookie", cookie)
+                      }
+
+                      val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                      manager.enqueue(request)
+
+                      Toast.makeText(this, "ডাউনলোড শুরু হয়েছে", Toast.LENGTH_SHORT).show()
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "ডাউনলোড করা যায়নি", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              class DownloadBridge(private val activity: MainActivity) {
+
+                  @JavascriptInterface
+                  fun saveBase64File(
+                      fileName: String,
+                      mimeType: String,
+                      base64Data: String
+                  ) {
+                      activity.runOnUiThread {
+                          try {
+                              val safeName = fileName
+                                  .substringAfterLast("/")
+                                  .substringAfterLast("\\")
+                                  .ifBlank { "business-report" }
+
+                              val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                  val values = ContentValues().apply {
+                                      put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                                      put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                                      put(
+                                          MediaStore.MediaColumns.RELATIVE_PATH,
+                                          Environment.DIRECTORY_DOWNLOADS + "/Smart Business Manager"
+                                      )
+                                  }
+
+                                  val resolver = activity.contentResolver
+                                  val fileUri = resolver.insert(
+                                      MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                      values
+                                  ) ?: throw Exception("File creation failed")
+
+                                  resolver.openOutputStream(fileUri)?.use {
+                                      it.write(bytes)
+                                  } ?: throw Exception("File writing failed")
+
+                              } else {
+                                  val folder = activity.getExternalFilesDir(
+                                      Environment.DIRECTORY_DOWNLOADS
+                                  ) ?: throw Exception("Folder unavailable")
+
+                                  if (!folder.exists()) folder.mkdirs()
+
+                                  FileOutputStream(File(folder, safeName)).use {
+                                      it.write(bytes)
+                                  }
+                              }
+
+                              Toast.makeText(
+                                  activity,
+                                  "রিপোর্ট Downloads ফোল্ডারে সেভ হয়েছে",
+                                  Toast.LENGTH_LONG
+                              ).show()
+
+                          } catch (e: Exception) {
+                              Toast.makeText(
+                                  activity,
+                                  "রিপোর্ট সেভ করা যায়নি",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                          }
+                      }
                   }
               }
 
